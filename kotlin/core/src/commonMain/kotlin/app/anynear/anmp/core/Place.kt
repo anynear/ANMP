@@ -161,10 +161,13 @@ data class PlaceSharing(
 @Serializable
 internal data class SosReady(val person: String, val precise: Boolean, val at: Long)
 
-/** A person asks us to be its contact for calls, not answered yet; [circleId] if it asked a whole circle. */
+/**
+ * A person asks us to be its contact for calls, not answered yet; [circleId] if it asked a whole circle. [at]: when it
+ * asked (ms), to date the question with. [id]: ID of the question (b64u; `null` if stored by an older version).
+ */
 @JsExport
 @Serializable
-data class SosAsk(val person: String, val at: Long, val circleId: String? = null)
+data class SosAsk(val person: String, val at: Long, val circleId: String? = null, val id: String? = null)
 
 /**
  * A call for the helpers as the apps use it (kind sos, ADR 0083 §2–§4): the own one, or one of a person we help.
@@ -205,9 +208,23 @@ data class SosCall(
     )
 }
 
-/** An own answer to a person that asked us to be its contact for calls ([agree]), and when ([at], ms). */
+/**
+ * An own answer to a person that asked us to be its contact for calls ([agree]), and when ([at], ms). [question] and
+ * [asked] name the question it answers, so that this question is answered wherever and whenever it is read again:
+ * its ID (b64u) and its time as the asker wrote it (ms, whole seconds). Both empty in answers of older versions.
+ */
 @Serializable
-internal data class SosAnswer(val agree: Boolean, val at: Long)
+internal data class SosAnswer(val agree: Boolean, val at: Long, val asked: Long = 0, val question: String? = null) {
+    /**
+     * Whether the question [id] asked at [askedAt] (ms) is answered by this: it is the one answered or an older one.
+     * Another question of the same second counts as new. Without [asked] (older versions): asked before the answer.
+     */
+    fun covers(id: String?, askedAt: Long): Boolean = when {
+        id != null && id == question -> true
+        asked > 0 -> askedAt < asked
+        else -> askedAt <= at
+    }
+}
 
 /**
  * What is kept of a person's place when a new message comes. A phone that could not locate itself (at night in the

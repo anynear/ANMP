@@ -6,6 +6,7 @@ import app.anynear.andp.StreamNew
 import app.anynear.andp.bytesToHex
 import app.anynear.andp.watchId
 import app.anynear.andp.Credentials
+import app.anynear.andp.GetOptions
 import app.anynear.andp.Grant
 import app.anynear.andp.GrantBody
 import app.anynear.andp.Hash
@@ -325,18 +326,18 @@ class AnmpCore(
             if (started) return info
             started = true
         }
-        cs.launch { net.run() }
-        cs.launch { checkClientLevel() }
+        loop("net") { net.run() }
+        loop("client level") { checkClientLevel() }
         cs.launch { transport.resumeAll() }
-        cs.launch { kickWritesOnChange() }
-        cs.launch { pollAll() }
-        cs.launch { reseedLoop() }
-        cs.launch { maintenance() }
-        cs.launch { watchLoop() }
-        cs.launch { streamLoop() }
-        cs.launch { announceOnChange() }
-        cs.launch { syncOnChange() }
-        cs.launch { profileLoop() }
+        loop("kick writes") { kickWritesOnChange() }
+        loop("poll") { pollAll() }
+        loop("reseed") { reseedLoop() }
+        loop("maintenance") { maintenance() }
+        loop("watch") { watchLoop() }
+        loop("stream") { streamLoop() }
+        loop("announce") { announceOnChange() }
+        loop("sync") { syncOnChange() }
+        loop("profile") { profileLoop() }
         if (tellContactsOnStart) cs.launch {
             delay(timings.reannounceDelay)
             state.members.filter { it.circleId == MemberState.CONTACTS }.map { it.deviceId }.distinct().forEach { runCatching { sendProfileTo(it) } }
@@ -346,14 +347,22 @@ class AnmpCore(
             delay(timings.reannounceDelay)
             onCore { runCatching { sendProfileToContacts() } }
         }
-        cs.launch { flushSeenLoop() }
-        cs.launch { alertClock() }
+        loop("seen") { flushSeenLoop() }
+        loop("alert clock") { alertClock() }
         cs.launch {
             delay(timings.reannounceDelay)
             onCore { runCatching { channelsOnStart() }.onFailure { e -> if (e is CancellationException) throw e else log.log("channels: ${e.message}") } }
         }
-        cs.launch { storedAlerts.drop(1).debounce(ALERT_SAVE_DELAY).collect { if (!revokedHere) runCatching { saveAlerts(it) } } }
+        loop("alerts") { storedAlerts.drop(1).debounce(ALERT_SAVE_DELAY).collect { if (!revokedHere) runCatching { saveAlerts(it) } } }
         return info
+    }
+
+    /**
+     * Starts a loop that runs until [stop] and survives its own errors ([keepRunning]): a request that failed or a store
+     * that refused a write must not end fetching, sending or maintenance until the next start of the app.
+     */
+    private fun loop(name: String, block: suspend () -> Unit) = cs.launch {
+        keepRunning(timings.backoffMin, timings.backoffMax, { e -> log.log("$name: ${e::class.simpleName}: ${e.message}, starting again") }, block)
     }
 
     /** Stops all loops. Pending writes continue after the next [start]. */
@@ -1691,7 +1700,9 @@ class AnmpCore(
                 log.log("list ${l.access.name.take(8)} at ${relay.site}: ${e.status}")
                 delay(backoff)
                 backoff = minOf(backoff * 2, timings.backoffMax)
-            } catch (e: Exception) {
+            } catch (e: Throwable) {
+                // Every error, also one that is no Exception (a failed fetch in the browser): this list tries again by
+                // itself, and its failure must not end the lists of the other spaces and relays with it.
                 // Only the first failure in a row, so that a relay that stays away does not fill the log.
                 if (backoff == timings.backoffMin) log.log("list ${l.access.name.take(8)} at ${relay.site}: ${e::class.simpleName}")
                 answered = false
@@ -1703,7 +1714,7 @@ class AnmpCore(
     }
 
     private suspend fun entryBytes(l: Listed, relay: Relay, o: ListedObject): ByteArray? =
-        o.inline() ?: runCatching { pool.client(relay)?.get(l.access.cred, l.access.space, o.id)?.data }.getOrNull()
+        o.inline() ?: runCatching { pool.client(relay)?.get(l.access.cred, l.access.space, o.id, GetOptions(size = o.size))?.data }.getOrNull()
 
     private suspend fun handleListed(l: Listed, relay: Relay, o: ListedObject) {
         val id = o.id.toString()
@@ -2983,8 +2994,15 @@ class AnmpCore(
             // We introduced, and the person we introduced to wants it: pass it on, if the introduced one is still a contact.
             by == ownPersonId && sender == to -> {
                 val contact = state.members.firstOrNull { it.circleId == MemberState.CONTACTS && it.person == introduced } ?: return
+                // Once per introduction on this device: the answer is read again when a relay lists the mailbox from an
+                // older place (a new holder, a lost cursor), and must then neither go out nor be reported again.
+                val introId = B64.encode(card.id)
+                if (introId in state.introsPassed) return
+                // Read on a device that is still loading its mailbox: an old step, another own device saw it when it came.
+                val history = !state.mailboxRead
                 directTo(introduced, "", introReply = r, own = false)
-                emit(CoreEvent.IntroAccepted(B64.encode(card.id), to, introduced, contact.name))
+                update { s -> s.copy(introsPassed = (s.introsPassed + introId).takeLast(INTROS_PASSED_MAX)) }
+                emit(CoreEvent.IntroAccepted(introId, to, introduced, contact.name, timestampMillis = o.content.ts * 1000, history = history))
             }
             // We were introduced, the introducer (a contact of ours) passes on the request of [to].
             introduced == ownPersonId && sender == by -> {
@@ -3671,12 +3689,14 @@ class AnmpCore(
         answerSos(personOf(person), agree)
     }
 
-    private suspend fun answerSos(to: String, agree: Boolean): Boolean {
+    /** [question]: the question this answers, if it is not the open one of [to]. */
+    private suspend fun answerSos(to: String, agree: Boolean, question: SosAsk? = null): Boolean {
         if (to == ownPersonId) return false
         val c = content(id = Anmp.newMessageId(), sos = AnmpSos(Anmp.newMessageId(), if (agree) AnmpSos.AGREE else AnmpSos.REFUSE), ts = nowS())
         if (!postPerson(to, AnmpKind.SOS, c)) return false
+        val open = question ?: state.sosAsks.filter { it.person == to }.maxByOrNull { it.at }
         update { s -> s.copy(sosAgreed = if (agree) (s.sosAgreed + to).distinct() else s.sosAgreed - to, sosAsks = s.sosAsks.filter { it.person != to }) }
-        keepSosAnswer(to, agree)
+        keepSosAnswer(to, agree, open?.at ?: 0, open?.id)
         emit(CoreEvent.SosContactsChanged(to))
         return true
     }
@@ -3691,9 +3711,13 @@ class AnmpCore(
             runCatching { coreJson.decodeFromString(SOS_ANSWERS_SERIALIZER, B64.decode(st.value).decodeToString()) }.getOrNull()
         }.orEmpty()
 
-    private suspend fun keepSosAnswer(person: String, agree: Boolean) {
+    /** [asked], [question]: the question answered ([SosAnswer]); without one, the one of the answer before stays. */
+    private suspend fun keepSosAnswer(person: String, agree: Boolean, asked: Long = 0, question: String? = null) {
         val t = now()
-        val next = (sosAnswers() + (person to SosAnswer(agree, t))).entries.sortedBy { it.value.at }.takeLast(SOS_ANSWERS_MAX).associate { it.key to it.value }
+        val known = sosAnswers()
+        val before = known[person]
+        val answer = if (before != null && before.asked >= asked) SosAnswer(agree, t, before.asked, before.question) else SosAnswer(agree, t, asked, question)
+        val next = (known + (person to answer)).entries.sortedBy { it.value.at }.takeLast(SOS_ANSWERS_MAX).associate { it.key to it.value }
         val value = B64.encode(coreJson.encodeToString(SOS_ANSWERS_SERIALIZER, next).encodeToByteArray())
         update { s -> s.copy(profile = s.profile.copy(settings = s.profile.settings.filterNot { it.name == SOS_ANSWERS } + SharedSetting(SOS_ANSWERS, value, t))) }
         profileChanged()
@@ -3707,7 +3731,7 @@ class AnmpCore(
         update { s ->
             s.copy(
                 sosAgreed = (s.sosAgreed.filter { answers[it]?.agree != false } + answers.filter { it.value.agree }.keys).distinct(),
-                sosAsks = s.sosAsks.filter { a -> answers[a.person].let { it == null || it.at < a.at } },
+                sosAsks = s.sosAsks.filterNot { a -> answers[a.person]?.covers(a.id, a.at) == true },
             )
         }
         val agreedBefore = before.sosAgreed.toSet()
@@ -3778,15 +3802,19 @@ class AnmpCore(
         return@onCore true
     }
 
-    private suspend fun onSosContact(person: String, circleId: String?, at: Long, st: Int, precise: Boolean? = null) {
+    private suspend fun onSosContact(person: String, circleId: String?, at: Long, st: Int, precise: Boolean? = null, id: String? = null) {
         if (person == ownPersonId) return
         when (st) {
             AnmpSos.ASK -> when {
+                // A question we answered, read again (a relay lists the mailbox from an older place, or a new device
+                // loads its history): it is answered, also with a no, and nobody is asked twice. A new question is
+                // younger than the one the answer was for.
+                sosAnswers()[person]?.takeIf { it.asked > 0 }?.covers(id, at) == true -> Unit
                 // Said yes before: the asker learns it again, nobody is asked twice.
                 // Right here and in order, so that a later no of the person is not overtaken by this yes.
-                person in state.sosAgreed -> answerSos(person, true)
+                person in state.sosAgreed -> answerSos(person, true, SosAsk(person, at, circleId, id))
                 state.sosAsks.none { it.person == person } -> {
-                    update { s -> s.copy(sosAsks = (s.sosAsks + SosAsk(person, at, circleId)).takeLast(SOS_ASKS_MAX)) }
+                    update { s -> s.copy(sosAsks = (s.sosAsks + SosAsk(person, at, circleId, id)).takeLast(SOS_ASKS_MAX)) }
                     emit(CoreEvent.SosAsked(person, circleId))
                 }
             }
@@ -3795,7 +3823,8 @@ class AnmpCore(
                 if (circleId != null) return
                 if (person !in state.sosAgreed && state.sosAsks.none { it.person == person }) return
                 update { s -> s.copy(sosAgreed = s.sosAgreed - person, sosAsks = s.sosAsks.filter { it.person != person }) }
-                keepSosAnswer(person, false)
+                // Every question up to the second of this message is over with it.
+                keepSosAnswer(person, false, asked = at + 1000)
                 emit(CoreEvent.SosContactsChanged(person))
             }
             // An answer counts only from someone we asked, and only sent to us alone.
@@ -3986,7 +4015,7 @@ class AnmpCore(
         if (!w.plausible) return
         val id = B64.encode(w.id)
         val at = ts * 1000
-        if (w.state >= AnmpSos.ASK) return onSosContact(person, circleId, at, w.state, w.precise)
+        if (w.state >= AnmpSos.ASK) return onSosContact(person, circleId, at, w.state, w.precise, id)
         val known = state.sos.firstOrNull { it.id == id }
         // Stored before the person of the sending device was known: the device stands for its person.
         val knownOwner = known?.owner?.let(::personOf)
@@ -7035,6 +7064,9 @@ class AnmpCore(
         private val PLACE_LIFETIME = 1.days
         private const val SOS_MIDS = 30
         private const val SOS_ASKS_MAX = 50
+
+        /** Introductions whose answer was passed on, remembered so that each is passed on and reported once. */
+        private const val INTROS_PASSED_MAX = 200
         private const val SHARINGS_MAX = 500
 
         /** Setting of the core in the profile space: the own answers to contacts for calls (ADR 0121 §25). */

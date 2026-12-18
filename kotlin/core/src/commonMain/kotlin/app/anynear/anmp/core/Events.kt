@@ -60,9 +60,18 @@ sealed class CoreEvent {
 
     /**
      * The person [toPerson] wants the contact [person] (named [name]) we introduced (ADR 0116 §3); the request is passed
-     * on to [person]. Whether it agrees, we do not learn.
+     * on to [person]. Whether it agrees, we do not learn. Once per introduction on a device, also when the answer is read
+     * again. [timestampMillis]: when [toPerson] answered, to date the step with (not the time it was read). [history]:
+     * read while this device loads its mailbox for the first time ([AnmpCore.loading]), so an old step: nothing to notify.
      */
-    class IntroAccepted(val introId: String, val toPerson: String, val person: String, val name: String) : CoreEvent()
+    class IntroAccepted(
+        val introId: String,
+        val toPerson: String,
+        val person: String,
+        val name: String,
+        val timestampMillis: Long = 0,
+        val history: Boolean = false,
+    ) : CoreEvent()
 
     /**
      * Reaction [emoji] (`""` = withdrawn) by [fromDevice] on message [targetMid] of the installation with tag [targetTag]

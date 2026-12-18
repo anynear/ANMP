@@ -230,6 +230,8 @@ internal data class CoreState(
     val sosContacts: List<SosContact> = emptyList(),
     val sosAsks: List<SosAsk> = emptyList(),
     val sosAgreed: List<String> = emptyList(),
+    /** IDs of the introductions (ADR 0116 §3) whose answer this device passed on and reported, newest last. */
+    val introsPassed: List<String> = emptyList(),
     /** Whether calls of the persons we said yes to carry their precise place, as each said last (ADR 0125 §8). */
     val sosReady: List<SosReady> = emptyList(),
     /** Whether the own calls carry the precise place, as this device knows it, and what each contact was told. */

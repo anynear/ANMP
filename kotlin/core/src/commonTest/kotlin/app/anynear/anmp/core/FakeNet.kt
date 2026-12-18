@@ -112,6 +112,7 @@ internal class FakeNet private constructor(val netKey: SigningKey, val relays: L
         if (host == "seed.test") return scope.respond(AndpJsonText.encodeToString(SignedList.serializer(), signed), HttpStatusCode.OK, headersOf(HttpHeaders.ContentType, "application/json"))
         val relay = relays.firstOrNull { it.relay.host == host } ?: throw IllegalStateException("unknown host $host")
         if (relay.offline) throw IllegalStateException("relay ${relay.relay.site} offline")
+        relay.failWith?.invoke(r)?.let { throw it }
         return relay.handle(scope, r, this)
     }
 
@@ -220,6 +221,12 @@ internal class FakeRelay(val node: SigningKey, val relay: Relay) {
 
     /** Simulated outage: every request fails like a broken connection. */
     var offline = false
+
+    /**
+     * Like [offline] for the requests it returns an error for, thrown as the engine would, e.g. the
+     * `Error("Fail to fetch")` of the browser (no [Exception]).
+     */
+    var failWith: ((HttpRequestData) -> Throwable?)? = null
 
     /** Held writes: a PUT for which this returns `true` waits until [releasePuts] (a slow upload, a stuck relay). */
     var holdPut: ((space: Key, size: Int) -> Boolean)? = null

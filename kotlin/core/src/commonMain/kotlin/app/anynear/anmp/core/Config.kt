@@ -68,6 +68,11 @@ class AnmpCoreConfig(
      * own (e.g. a local `id -person`). A link of any other issuer is refused.
      */
     val loginIssuers: List<String> = listOf(AnmpLogin.ISSUER),
+    /**
+     * Base of the issuers of organisations (ADR 0130): a login link of `{base}/{org}` is accepted for every
+     * organisation. Empty: none. Only test builds change it (e.g. a local `id`).
+     */
+    val orgIssuerBase: String = AnmpLogin.ORG_ISSUER_BASE,
 ) {
     companion object {
         const val SEED_URL = "https://anynear.net"

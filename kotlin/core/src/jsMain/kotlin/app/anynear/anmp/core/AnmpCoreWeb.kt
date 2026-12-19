@@ -387,6 +387,21 @@ class AnmpCoreWeb private constructor(private val core: AnmpCore, private val ho
     /** Confirms a login after the person unlocked; [LoginResult.status] tells what happened. */
     fun confirmLogin(info: LoginInfo, n: Int, name: String): Promise<LoginResult> = GlobalScope.promise { core.confirmLogin(info, n, name) }
 
+    /** The organisations this person is linked to, as kept here ([AnmpCore.organisations]); changes come as [CoreEvent.OrganisationsChanged]. */
+    fun organisations(): Promise<Array<Organisation>> = GlobalScope.promise { core.organisations() }
+
+    /** Asks the organisations about the membership ([AnmpCore.refreshOrganisations]); [org] empty: all. */
+    fun refreshOrganisations(org: String): Promise<Array<Organisation>> = GlobalScope.promise { core.refreshOrganisations(org) }
+
+    /** Leaves an organisation ([AnmpCore.leaveOrganisation]). */
+    fun leaveOrganisation(org: String): Promise<LoginResult> = GlobalScope.promise { core.leaveOrganisation(org) }
+
+    /** Which circles and contacts belong to which organisation ([AnmpCore.orgAssignments]). */
+    fun orgAssignments(): Promise<Array<OrgAssignment>> = GlobalScope.promise { core.orgAssignments() }
+
+    /** Puts a circle or contact on the side of [org], empty for private ([AnmpCore.assignToOrganisation]). */
+    fun assignToOrganisation(kind: String, id: String, org: String): Promise<Boolean> = GlobalScope.promise { core.assignToOrganisation(kind, id, org) }
+
     fun leaveChannel(channelId: String): Promise<Unit> = GlobalScope.promise { core.leaveChannel(channelId) }
 
     /** Alert without attachments into an own channel; [until] Unix seconds or 0, [replaces] hex ID or `null`. */
@@ -677,9 +692,13 @@ class AnmpCoreWeb private constructor(private val core: AnmpCore, private val ho
         )
 
         /** Like [createDefaultWithCurated]; files of the core go to [blobs], so they survive a reload. */
-        fun createDefaultWithBlobs(storage: WebStorage, blobs: WebBlobStore, embeddedList: String, curatedChannels: Array<String>): AnmpCoreWeb = create(
-            AnmpCoreConfig.NETWORK_KEY, AnmpCoreConfig.NETWORK_ID, embeddedList, storage, curatedChannels, blobs,
-        )
+        fun createDefaultWithBlobs(
+            storage: WebStorage,
+            blobs: WebBlobStore,
+            embeddedList: String,
+            curatedChannels: Array<String>,
+            orgIssuerBase: String = "",
+        ): AnmpCoreWeb = create(AnmpCoreConfig.NETWORK_KEY, AnmpCoreConfig.NETWORK_ID, embeddedList, storage, curatedChannels, blobs, orgIssuerBase)
 
         /** Core in the network with key [networkKey] (b64u); [networkId] `""` = derived from the key (first key); [blobs] `null` = in memory. */
         fun create(
@@ -689,13 +708,15 @@ class AnmpCoreWeb private constructor(private val core: AnmpCore, private val ho
             storage: WebStorage,
             curatedChannels: Array<String> = emptyArray(),
             blobs: WebBlobStore? = null,
+            /** Where the issuers of organisations live (ADR 0130); empty: [AnmpLogin.ORG_ISSUER_BASE]. For local tests. */
+            orgIssuerBase: String = "",
         ): AnmpCoreWeb {
             val key = Key.parse(networkKey)
             val id = if (networkId.isEmpty()) app.anynear.andp.networkId(key) else Hash.parse(networkId)
             val stores = WebStores(storage)
             val platform = AnmpPlatform(stores, stores, blobs?.let(::WebBlobs) ?: MemoryBlobStore())
             val hostRef = WebHostRef()
-            return AnmpCoreWeb(AnmpCore(GlobalScope, AnmpCoreConfig(id, key, embeddedList, curatedChannels = curatedChannels.toList()), platform, host = hostRef), hostRef)
+            return AnmpCoreWeb(AnmpCore(GlobalScope, AnmpCoreConfig(id, key, embeddedList, curatedChannels = curatedChannels.toList(), orgIssuerBase = orgIssuerBase.ifEmpty { AnmpLogin.ORG_ISSUER_BASE }), platform, host = hostRef), hostRef)
         }
     }
 }

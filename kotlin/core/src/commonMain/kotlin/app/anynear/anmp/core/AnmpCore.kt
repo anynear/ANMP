@@ -2467,11 +2467,16 @@ class AnmpCore(
     suspend fun parsePair(text: String): PairOffer? = linkHosts.firstNotNullOfOrNull { AnmpLinks.parsePair(text, it) }
 
     /**
-     * Reads a login link (`/l#…`, ADR 0122), also inside text; `null` if none, broken or from an issuer not in
-     * [AnmpCoreConfig.loginIssuers].
+     * Reads a login link (`/l#…`, ADR 0122), also inside text; `null` if none, broken or from an issuer that is neither
+     * in [AnmpCoreConfig.loginIssuers] nor one of an organisation ([AnmpCoreConfig.orgIssuerBase], ADR 0130).
      */
     fun parseLoginLink(text: String): LoginLink? =
-        linkHosts.firstNotNullOfOrNull { AnmpLogin.parse(text, it) }?.takeIf { l -> config.loginIssuers.any { it.trimEnd('/') == l.issuer } }
+        linkHosts.firstNotNullOfOrNull { AnmpLogin.parse(text, it) }?.takeIf { knownIssuer(it.issuer) }
+            ?.let { LoginLink(it.issuer, it.req, orgOfIssuer(it.issuer).orEmpty()) }
+
+    private fun orgOfIssuer(issuer: String): String? = AnmpLogin.orgOf(issuer, config.orgIssuerBase)
+
+    private fun knownIssuer(issuer: String): Boolean = config.loginIssuers.any { it.trimEnd('/') == issuer } || orgOfIssuer(issuer) != null
 
     /** Whether [text] holds a login link at all (also a broken one or of an unknown issuer). */
     fun isLoginLink(text: String): Boolean = linkHosts.any { AnmpLogin.isLink(text, it) }
@@ -2480,7 +2485,8 @@ class AnmpCore(
 
     /** `GET {issuer}/l/info` (ANIP §10a.3): service, domain and the three numbers. Changes nothing. */
     suspend fun loginInfo(link: LoginLink): LoginInfo {
-        if (config.loginIssuers.none { it.trimEnd('/') == link.issuer }) return LoginInfo(LoginResult.INVALID)
+        if (!knownIssuer(link.issuer)) return LoginInfo(LoginResult.INVALID)
+        val org = orgOfIssuer(link.issuer)
         val res = runCatching {
             withTimeout(LOGIN_TIMEOUT) { http.get(link.issuer + "/l/info") { parameter("r", link.req) }.let { it.status.value to it.bodyAsText() } }
         }.getOrElse { if (it is CancellationException && it !is TimeoutCancellationException) throw it else return LoginInfo(LoginResult.OFFLINE) }
@@ -2490,16 +2496,27 @@ class AnmpCore(
         if (code != 200) return LoginInfo(LoginResult.OFFLINE)
         val w = runCatching { coreJson.decodeFromString(LoginInfoWire.serializer(), body) }.getOrNull()
             ?.takeIf { it.client.isNotEmpty() && it.name.isNotEmpty() && it.domain.isNotEmpty() && it.choices.size == 3 } ?: return LoginInfo(LoginResult.INVALID)
-        return LoginInfo(LoginResult.OK, link.issuer, link.req, w.client, w.name.take(80), w.domain.take(253), w.choices.toIntArray(), w.exp)
+        if (org == null) return LoginInfo(LoginResult.OK, link.issuer, link.req, w.client, w.name.take(80), w.domain.take(253), w.choices.toIntArray(), w.exp)
+        // An organisation: the answer must name the organisation of the address, and linking has its own client ID so
+        // that a signature for one purpose never counts for the other.
+        val link2 = w.kind == AnmpLogin.KIND_LINK
+        if (w.org != org || w.orgName.isBlank() || w.kind != AnmpLogin.KIND_LOGIN && !link2 || link2 != (w.client == AnmpLogin.CLIENT_LINK)) return LoginInfo(LoginResult.INVALID)
+        return LoginInfo(
+            LoginResult.OK, link.issuer, link.req, w.client, w.name.take(80), w.domain.take(253), w.choices.toIntArray(), w.exp,
+            kind = w.kind, org = org, orgName = w.orgName.take(80), memberName = w.person?.name.orEmpty().take(80), memberEmail = w.person?.email.orEmpty().take(254),
+        )
     }
 
     /**
+     * At an organisation ([LoginInfo.org]) the same call links ([AnmpLogin.KIND_LINK]) or signs in; [name] is not used there.
+     *
      * Confirms a login after the person picked [n] and unlocked the device (ANIP §10a.3): signs with the device key and
      * sends `POST {issuer}/l/confirm` with the own key chain. The app asks for the device lock before calling this.
      */
     suspend fun confirmLogin(info: LoginInfo, n: Int, name: String): LoginResult {
-        if (info.status != LoginResult.OK || config.loginIssuers.none { it.trimEnd('/') == info.issuer }) return LoginResult(LoginResult.INVALID)
-        val clean = AnmpLogin.cleanName(name) ?: return LoginResult(LoginResult.BAD_NAME)
+        if (info.status != LoginResult.OK || !knownIssuer(info.issuer) || info.org != orgOfIssuer(info.issuer).orEmpty()) return LoginResult(LoginResult.INVALID)
+        // An organisation knows its member from the directory and does not use the name; it still is part of the signature.
+        val clean = AnmpLogin.cleanName(name) ?: if (info.org.isEmpty()) return LoginResult(LoginResult.BAD_NAME) else "-"
         val req = runCatching { B64.decode(info.req) }.getOrNull() ?: return LoginResult(LoginResult.INVALID)
         val body = onCore {
             val proof = state.ownProof ?: return@onCore null
@@ -2517,6 +2534,16 @@ class AnmpCore(
         }.getOrElse { if (it is CancellationException && it !is TimeoutCancellationException) throw it else return LoginResult(LoginResult.OFFLINE) }
         val (code, text) = res
         val answer = runCatching { coreJson.decodeFromString(LoginAnswerWire.serializer(), text) }.getOrNull()
+        // Linked or signed in at an organisation: keep it, so the person sees where they are a member. A sign-in also
+        // counts, it brings an organisation linked on a device that was reset since.
+        if (code == 200 && answer?.ok == true && info.org.isNotEmpty()) onCore {
+            val before = orgEntries()[info.org]
+            val linked = info.kind == AnmpLogin.KIND_LINK
+            keepOrgs(orgEntries() + (info.org to OrgEntry(
+                info.issuer, info.orgName, if (linked) info.memberName else before?.member.orEmpty(),
+                if (linked) info.memberEmail else before?.email.orEmpty(), before?.since ?: now(),
+            )))
+        }
         return LoginResult(
             when {
                 code == 200 && answer?.ok == true -> LoginResult.OK
@@ -2527,6 +2554,132 @@ class AnmpCore(
                 else -> LoginResult.OFFLINE
             },
         )
+    }
+
+    // --- Organisations this person is linked to (ADR 0130 §4) ----------------------------------------------
+
+    private fun orgEntries(): Map<String, OrgEntry> =
+        state.profile.settings.firstOrNull { it.name == ORGS }?.let { st ->
+            runCatching { coreJson.decodeFromString(ORGS_SERIALIZER, B64.decode(st.value).decodeToString()) }.getOrNull()
+        }.orEmpty()
+
+    /** The list is a setting of the core in the profile space ([ORGS]), so every own device shows the same. */
+    private suspend fun keepOrgs(next: Map<String, OrgEntry>) {
+        val kept = next.entries.sortedBy { it.value.since }.takeLast(ORGS_MAX).associate { it.key to it.value }
+        val value = B64.encode(coreJson.encodeToString(ORGS_SERIALIZER, kept).encodeToByteArray())
+        if (state.profile.settings.firstOrNull { it.name == ORGS }?.value == value) return
+        val t = now()
+        update { s -> s.copy(profile = s.profile.copy(settings = s.profile.settings.filterNot { it.name == ORGS } + SharedSetting(ORGS, value, t))) }
+        profileChanged()
+        emit(CoreEvent.OrganisationsChanged())
+    }
+
+    /** The organisations this person is linked to, oldest first. A person may be a member of several. */
+    suspend fun organisations(): Array<Organisation> = onCore {
+        orgEntries().entries.sortedBy { it.value.since }
+            .map { (org, e) -> Organisation(org, e.issuer, e.name, e.member, e.email, e.since, e.gone) }.toTypedArray()
+    }
+
+    private fun orgAssigned(): Map<String, String> =
+        state.profile.settings.firstOrNull { it.name == ORG_ASSIGN }?.let { st ->
+            runCatching { coreJson.decodeFromString(ORG_ASSIGN_SERIALIZER, B64.decode(st.value).decodeToString()) }.getOrNull()
+        }.orEmpty()
+
+    private suspend fun keepAssigned(next: Map<String, String>) {
+        val value = B64.encode(coreJson.encodeToString(ORG_ASSIGN_SERIALIZER, next.entries.sortedBy { it.key }.associate { it.key to it.value }).encodeToByteArray())
+        if (state.profile.settings.firstOrNull { it.name == ORG_ASSIGN }?.value == value) return
+        val t = now()
+        update { s -> s.copy(profile = s.profile.copy(settings = s.profile.settings.filterNot { it.name == ORG_ASSIGN } + SharedSetting(ORG_ASSIGN, value, t))) }
+        profileChanged()
+        emit(CoreEvent.OrganisationsChanged())
+    }
+
+    /** Which circles and contacts belong to which organisation; everything else is private. Known without a connection. */
+    suspend fun orgAssignments(): Array<OrgAssignment> = onCore {
+        orgAssigned().mapNotNull { (k, org) -> k.split(':', limit = 2).takeIf { it.size == 2 }?.let { OrgAssignment(it[0], it[1], org) } }.toTypedArray()
+    }
+
+    /**
+     * Puts a circle or a contact on the side of [org], or back to private with an empty [org]. Only organisations
+     * the person is linked to count. A setting of the person in the profile space, so every own device sorts alike.
+     */
+    suspend fun assignToOrganisation(kind: String, id: String, org: String): Boolean = onCore {
+        if (kind !in ASSIGN_KINDS || id.isEmpty() || org.isNotEmpty() && org !in orgEntries()) return@onCore false
+        val key = "$kind:$id"
+        keepAssigned(if (org.isEmpty()) orgAssigned() - key else orgAssigned() + (key to org))
+        true
+    }
+
+    /** Signed `POST {issuer}/l/member`; `null` with a [LoginResult] code when there is no answer to read. */
+    private suspend fun askMember(org: String, action: String): Pair<MemberAnswerWire?, String> {
+        val issuer = onCore { orgEntries()[org]?.issuer }?.takeIf { orgOfIssuer(it) == org } ?: return null to LoginResult.INVALID
+        val body = onCore {
+            val proof = state.ownProof ?: return@onCore null
+            val ts = nowS()
+            MemberAskWire(action, ts, proof, me.signKey, B64.encode(me.device.sign(AnmpLogin.memberBytes(issuer, action, ts))))
+        } ?: return null to LoginResult.NO_CHAIN
+        val (code, text) = runCatching {
+            withTimeout(LOGIN_TIMEOUT) {
+                http.post("$issuer/l/member") {
+                    contentType(ContentType.Application.Json)
+                    setBody(coreJson.encodeToString(MemberAskWire.serializer(), body))
+                }.let { it.status.value to it.bodyAsText() }
+            }
+        }.getOrElse { if (it is CancellationException && it !is TimeoutCancellationException) throw it else return null to LoginResult.OFFLINE }
+        val answer = runCatching { coreJson.decodeFromString(MemberAnswerWire.serializer(), text) }.getOrNull()?.takeIf { it.org == org }
+        return when {
+            code == 200 && answer != null -> answer to LoginResult.OK
+            code == 403 -> null to LoginResult.REJECTED
+            code == 429 -> null to LoginResult.TOO_MANY
+            else -> null to LoginResult.OFFLINE
+        }
+    }
+
+    /**
+     * Asks the organisations whether this person still is a member and takes their name and the member's name. One
+     * that says no stays in the list as [Organisation.gone], so the person sees it and removes it themselves
+     * ([leaveOrganisation]); one that does not answer keeps what was known. [org] empty: all.
+     */
+    suspend fun refreshOrganisations(org: String = ""): Array<Organisation> {
+        val asked = onCore { orgEntries().keys.filter { org.isEmpty() || it == org } }
+        val answers = asked.mapNotNull { o -> askMember(o, AnmpLogin.MEMBER_CHECK).first?.let { o to it } }
+        if (answers.isNotEmpty()) onCore {
+            val known = orgEntries()
+            keepOrgs(known + answers.mapNotNull { (o, a) ->
+                val e = known[o] ?: return@mapNotNull null
+                o to OrgEntry(
+                    e.issuer, a.orgName.take(80).ifBlank { e.name }, a.person?.name?.take(80) ?: e.member,
+                    a.person?.email?.take(254) ?: e.email, e.since, gone = !a.member,
+                )
+            })
+        }
+        return organisations()
+    }
+
+    /**
+     * Leaves an organisation: the issuer drops the link of this person, the sign-ins that ran over it end, the person
+     * leaves the circles and removes the contacts assigned to it, and the entry goes from the list on every own device. The entry in the organisation's directory is theirs to remove.
+     * Without an answer of the issuer nothing changes ([LoginResult.OFFLINE]), so that no link stays there unseen.
+     */
+    suspend fun leaveOrganisation(org: String): LoginResult {
+        val (answer, status) = askMember(org, AnmpLogin.MEMBER_LEAVE)
+        if (answer == null || !answer.left) return LoginResult(if (answer == null) status else LoginResult.REJECTED)
+        // Clean leaving (ADR 0130 §4, rule 3): the circles and contacts of the organisation go, here and for the others.
+        val mine = orgAssignments().filter { it.org == org }
+        mine.forEach { a ->
+            runCatching {
+                when (a.kind) {
+                    AnmpLogin.ASSIGN_CIRCLE -> leaveCircle(a.id)
+                    AnmpLogin.ASSIGN_PERSON -> removeContact(a.id)
+                    AnmpLogin.ASSIGN_CHANNEL -> leaveChannel(a.id)
+                }
+            }
+        }
+        onCore {
+            keepAssigned(orgAssigned().filterValues { it != org })
+            keepOrgs(orgEntries() - org)
+        }
+        return LoginResult(LoginResult.OK)
     }
 
     /** Joins by an invitation link (also inside text). The whole history comes from a member (ADR 0014). */
@@ -6740,6 +6893,7 @@ class AnmpCore(
             }
             emit(CoreEvent.ProfileChanged(takeName?.data?.decodeToString(), takeImage != null, imageBytes, takeSettings.mapValues { it.value.data }))
             if (SOS_ANSWERS in takeSettings) takeSosAnswers()
+            if (ORGS in takeSettings) emit(CoreEvent.OrganisationsChanged())
             // A picture from another own device also goes to this device's contacts.
             if (takeImage != null) sendProfileToContacts()
         }
@@ -7068,6 +7222,16 @@ class AnmpCore(
         /** Introductions whose answer was passed on, remembered so that each is passed on and reported once. */
         private const val INTROS_PASSED_MAX = 200
         private const val SHARINGS_MAX = 500
+
+        /** Setting of the core in the profile space: the organisations this person is linked to (ADR 0130 §4). */
+        internal const val ORGS = "anmp:orgs"
+        private const val ORGS_MAX = 50
+        private val ORGS_SERIALIZER = MapSerializer(String.serializer(), OrgEntry.serializer())
+
+        /** Setting of the core: `c:<circle>` or `p:<person>` → organisation the circle or contact belongs to. */
+        internal const val ORG_ASSIGN = "anmp:org.assign"
+        private val ASSIGN_KINDS = setOf(AnmpLogin.ASSIGN_CIRCLE, AnmpLogin.ASSIGN_PERSON, AnmpLogin.ASSIGN_CHANNEL)
+        private val ORG_ASSIGN_SERIALIZER = MapSerializer(String.serializer(), String.serializer())
 
         /** Setting of the core in the profile space: the own answers to contacts for calls (ADR 0121 §25). */
         internal const val SOS_ANSWERS = "anmp:sos.answers"

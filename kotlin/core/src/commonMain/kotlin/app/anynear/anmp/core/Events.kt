@@ -121,6 +121,9 @@ sealed class CoreEvent {
     /** A call for the helpers changed (ADR 0083 §2): raised, updated, answered or ended; read it with [AnmpCore.sosCalls]. */
     class SosChanged(val id: String, val owner: String) : CoreEvent()
 
+    /** The organisations this person is linked to changed, here or on another own device: [AnmpCore.organisations]. */
+    class OrganisationsChanged : CoreEvent()
+
     /** [person] asks us to be its contact for calls (ADR 0121 §25); read the open ones with [AnmpCore.sosAsks]. */
     class SosAsked(val person: String, val circleId: String?) : CoreEvent()
 

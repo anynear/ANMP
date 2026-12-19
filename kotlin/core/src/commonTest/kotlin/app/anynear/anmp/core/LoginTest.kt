@@ -19,6 +19,7 @@ import kotlinx.serialization.json.int
 import kotlinx.serialization.json.jsonObject
 import kotlinx.serialization.json.jsonPrimitive
 import kotlinx.serialization.json.long
+import kotlinx.coroutines.flow.first
 import kotlin.test.Test
 import kotlin.test.assertContentEquals
 import kotlin.test.assertEquals
@@ -148,5 +149,109 @@ class LoginTest {
 
         val b = device("Ben", config = config(net, listOf(FakeIssuer.ISSUER)), http = http)
         assertEquals(LoginResult.EXPIRED, b.core.loginInfo(LoginLink(FakeIssuer.ISSUER, B64.encode(req))).status)
+    }
+
+    /** An organisation's issuer (ADR 0130): accepted under the configured base, linking and signing in. */
+    @Test
+    fun organisationLinksAndSignsIn() = world {
+        val org = "A".repeat(43)
+        val base = "https://id.org.test"
+        val issuer = "$base/$org"
+        var kind = AnmpLogin.KIND_LINK
+        var claimed = org
+        var signed: Pair<String, String>? = null
+        var member = true
+        var memberDown = false
+        var left = false
+        val http = HttpClient(MockEngine { r ->
+            fun json(code: Int, body: String) = respond(body, HttpStatusCode.fromValue(code), headersOf(HttpHeaders.ContentType, "application/json"))
+            when (r.url.encodedPath) {
+                "/$org/l/info" -> {
+                    val client = if (kind == AnmpLogin.KIND_LINK) "link" else "console"
+                    json(200, """{"client":"$client","kind":"$kind","org":"$claimed","org_name":"Feuerwehr Test","name":"Console","domain":"id.org.test","choices":[17,42,80],"exp":9999999999,"person":{"name":"Kim","email":"kim@fw.test"}}""")
+                }
+                "/$org/l/confirm" -> {
+                    val o = Json.parseToJsonElement((r.body as TextContent).text).jsonObject
+                    val s = { k: String -> o[k]!!.jsonPrimitive.content }
+                    val client = if (kind == AnmpLogin.KIND_LINK) "link" else "console"
+                    val msg = AnmpLogin.confirmBytes(issuer, client, B64.decode(s("r")), o["n"]!!.jsonPrimitive.int, s("name"), o["ts"]!!.jsonPrimitive.long)
+                    if (!Key(B64.decode(s("key"))).verify(msg, Sig(B64.decode(s("sig"))))) json(403, "{}") else json(200, """{"ok":true}""").also { signed = client to s("name") }
+                }
+                "/$org/l/member" -> {
+                    val o = Json.parseToJsonElement((r.body as TextContent).text).jsonObject
+                    val s = { k: String -> o[k]!!.jsonPrimitive.content }
+                    val msg = AnmpLogin.memberBytes(issuer, s("action"), o["ts"]!!.jsonPrimitive.long)
+                    when {
+                        memberDown -> json(502, "{}")
+                        !Key(B64.decode(s("key"))).verify(msg, Sig(B64.decode(s("sig")))) -> json(403, "{}")
+                        s("action") == "leave" -> json(200, """{"member":false,"left":true,"org":"$org","org_name":"Feuerwehr Test"}""").also { left = true }
+                        else -> json(200, """{"member":$member,"org":"$org","org_name":"Feuerwehr Neu"${if (member) ""","person":{"name":"Kim K.","email":"kim@fw.test"}""" else ""}}""")
+                    }
+                }
+                else -> json(404, "{}")
+            }
+        })
+        val cfg = AnmpCoreConfig(
+            net.config().networkId, net.config().networkKey, seedUrl = "https://seed.test", timings = TEST_TIMINGS, radioInboxSpace = "",
+            radioInboxGrant = "", radioSoftwareSpace = "", radioSoftwareGrant = "", orgIssuerBase = base,
+        )
+        val a = device("Anna", config = cfg, http = http)
+        val link = assertNotNull(a.core.parseLoginLink(AnmpLogin.link("anynear.app", issuer, FakeIssuer.REQ)))
+        assertEquals(org, link.org)
+        // Not an organisation's address: wrong length, a path below it, another host.
+        assertNull(a.core.parseLoginLink(AnmpLogin.link("anynear.app", "$base/short", FakeIssuer.REQ)))
+        assertNull(a.core.parseLoginLink(AnmpLogin.link("anynear.app", "$issuer/x", FakeIssuer.REQ)))
+        assertNull(a.core.parseLoginLink(AnmpLogin.link("anynear.app", "https://id.org.test.evil.example/$org", FakeIssuer.REQ)))
+
+        val info = a.core.loginInfo(link)
+        assertEquals(LoginResult.OK, info.status)
+        assertEquals(AnmpLogin.KIND_LINK, info.kind)
+        assertEquals("Feuerwehr Test", info.orgName)
+        assertEquals("Kim", info.memberName)
+        assertEquals("kim@fw.test", info.memberEmail)
+        assertEquals(LoginResult.OK, a.core.confirmLogin(info, 42, "").status)
+        assertEquals("link" to "-", signed)
+        // Linking keeps the organisation with the member the person is there.
+        a.core.organisations().single().let {
+            assertEquals(org, it.org); assertEquals(issuer, it.issuer); assertEquals("Feuerwehr Test", it.name)
+            assertEquals("Kim", it.memberName); assertEquals("kim@fw.test", it.memberEmail); assertEquals(false, it.gone)
+        }
+
+        kind = AnmpLogin.KIND_LOGIN
+        val login = a.core.loginInfo(link)
+        assertEquals(AnmpLogin.KIND_LOGIN, login.kind)
+        assertEquals(LoginResult.OK, a.core.confirmLogin(login, 42, "Anna").status)
+        assertEquals("console" to "Anna", signed)
+
+        // Signing in keeps the member known from linking; asking the organisation takes its current names.
+        assertEquals("Kim", a.core.organisations().single().memberName)
+        a.core.refreshOrganisations().single().let { assertEquals("Feuerwehr Neu", it.name); assertEquals("Kim K.", it.memberName); assertEquals(false, it.gone) }
+        // A circle on the side of the organisation; one of an organisation the person is not linked to is refused.
+        val work = a.core.createCircle("Wache")
+        val home = a.core.createCircle("Familie")
+        assertEquals(true, a.core.assignToOrganisation(AnmpLogin.ASSIGN_CIRCLE, work.id, org))
+        assertEquals(false, a.core.assignToOrganisation(AnmpLogin.ASSIGN_CIRCLE, home.id, "C".repeat(43)))
+        a.core.orgAssignments().single().let { assertEquals(AnmpLogin.ASSIGN_CIRCLE, it.kind); assertEquals(work.id, it.id); assertEquals(org, it.org) }
+        // No answer changes nothing; removed there shows as gone and stays until the person removes it.
+        memberDown = true
+        assertEquals(false, a.core.refreshOrganisations().single().gone)
+        assertEquals(LoginResult.OFFLINE, a.core.leaveOrganisation(org).status)
+        assertEquals(1, a.core.organisations().size)
+        memberDown = false
+        member = false
+        a.core.refreshOrganisations(org).single().let { assertEquals(true, it.gone); assertEquals("Kim K.", it.memberName) }
+        assertEquals(LoginResult.OK, a.core.leaveOrganisation(org).status)
+        assertEquals(true, left)
+        assertEquals(0, a.core.organisations().size)
+        // Leaving takes the circle of the organisation along, the private one stays.
+        assertEquals(0, a.core.orgAssignments().size)
+        assertEquals(listOf(home.id), a.core.circles.first { l -> l.none { it.id == work.id && !it.removed } }.filterNot { it.removed }.map { it.id })
+        assertEquals(LoginResult.INVALID, a.core.leaveOrganisation(org).status)
+
+        // The answer must name the organisation of the address.
+        claimed = "B".repeat(43)
+        assertEquals(LoginResult.INVALID, a.core.loginInfo(link).status)
+        // The personal issuer keeps its rules: no organisation, the name is needed.
+        assertEquals("", assertNotNull(a.core.parseLoginLink(AnmpLogin.link("anynear.app", AnmpLogin.ISSUER, FakeIssuer.REQ))).org)
     }
 }

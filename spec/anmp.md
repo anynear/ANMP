@@ -982,6 +982,29 @@ service, domain and three numbers from `GET {issuer}/l/info?r=` b64u(request), a
 `anip/v1/person-confirm\n` issuer `\n` client ID `\n` b64u(request) `\n` number `\n` name `\n` Unix seconds. The
 person key keeps signing nothing but device lists.
 
+**Organisations** (ADR 0130): the issuer of an organisation is `https://id.org.anynear.app/{org}` with org = b64u of
+32 bytes; the app accepts the link of every organisation there. Link, requests and signature are the same. The answer
+of `l/info` also carries `kind` (`login` or `link`), `org` (must equal the one in the address), `org_name` and, when
+linking, `person` with name and address of the member. When linking, the client ID is `link`: the person ties this
+identity to their membership, afterwards the organisation signs them in by the same confirmation. The name is part of
+the signature but not used by the organisation; an empty one is sent as `-`.
+
+**Organisations of a person**: after linking or signing in at an organisation the core keeps it (ID, issuer, name of
+the organisation, name and address of the member) in the profile space as the setting `anmp:orgs`, a JSON map from
+the organisation's ID to `{issuer, name, member, email, since, gone}`; every own device shows the same list. A person
+may be linked to several organisations. `POST {issuer}/l/member` with `{action, ts, proof, key, sig}` asks about the
+own membership (`action` = `check`) or leaves (`leave`); the device signs
+`anip/v1/person-member\n` issuer `\n` action `\n` ts. The answer is `{member, left, org, org_name, person{name,email}}`
+and must name the organisation of the address. An organisation that answers `member: false` stays in the list marked
+as gone until the person removes it; without an answer nothing changes, also when leaving.
+
+**Sides**: a circle or a contact belongs to exactly one side, private or one organisation. The setting
+`anmp:org.assign` in the profile space is a JSON map from `c:<circle ID>`, `p:<person ID>` or `a:<channel ID>` to the
+organisation's ID;
+what is not in it is private. Only organisations of `anmp:orgs` are valid values. When the person leaves an
+organisation, the core leaves the circles and channels and removes the contacts assigned to it and drops their entries. Which side
+is shown is a matter of the app on each device and not part of this setting.
+
 ### Personal store (ADR 0041)
 
 "Meine Ablage" (my files) in the app: files of one identity that stay on the relays **without expiry** (`until = 0`, ANDP §3 rule 4),
